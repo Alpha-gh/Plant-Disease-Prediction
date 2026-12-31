@@ -1,0 +1,18 @@
+# Dataset paths (relative to the repository root: Plant-Disease-Prediction/)
+data:
+  train_dir: "../plant/New Plant Diseases Dataset(Augmented)/New Plant Diseases Dataset(Augmented)/train"
+  valid_dir: "../plant/New Plant Diseases Dataset(Augmented)/New Plant Diseases Dataset(Augmented)/valid"
+  test_dir: "../plant/test/test"
+  num_classes: 38
+
+# Model and training hyperparameters
+model_name: "efficientnet_b0"
+image_size: 224
+batch_size: 32
+num_workers: 4
+epochs: 15
+lr: 3.0e-4
+seed: 42
+
+# Output directory for checkpoints, metrics, and Grad-CAM visuals
+output_dir: "outputs"

@@ -1,0 +1,47 @@
+# Python byte-compiled / optimized / cache files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+env1/
+.venv/
+venv/
+env/
+ENV/
+
+# Model weights & checkpoints
+*.pth
+*.pt
+*.ckpt
+*.onnx
+*.safetensors
+
+# Experiment outputs (keep directory structure)
+outputs/*
+!outputs/.gitkeep
+
+# Logs & tracking
+*.log
+logs/
+runs/
+wandb/
+
+# Jupyter & IDE files
+.ipynb_checkpoints/
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Datasets
+data/
+plant/
