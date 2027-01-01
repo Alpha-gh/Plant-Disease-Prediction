@@ -9,11 +9,11 @@ from typing import Any, Callable
 
 import numpy as np
 import torch
-from PIL import Image
+from PIL import Image, ImageOps
 from torch.utils.data import DataLoader, Dataset
 from torchvision import datasets, transforms
 
-from src.utils import load_config, set_seed
+from src.utils import format_class_label, load_config, set_seed
 
 IMAGENET_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
 IMAGENET_STD: tuple[float, float, float] = (0.229, 0.224, 0.225)
@@ -86,7 +86,7 @@ class FlatImageDataset(Dataset[tuple[Any, str]]):
     def __getitem__(self, idx: int) -> tuple[Any, str]:
         image_path = self.image_paths[idx]
         with Image.open(image_path) as img:
-            image = img.convert("RGB")
+            image = ImageOps.exif_transpose(img).convert("RGB")
 
         if self.transform is not None:
             image = self.transform(image)
@@ -212,11 +212,6 @@ def _unnormalize(image_tensor: torch.Tensor) -> np.ndarray:
     return img.permute(1, 2, 0).numpy()
 
 
-def _format_label(class_name: str) -> str:
-    """Format PlantVillage-style class labels cleanly across two lines."""
-    return class_name.replace("___", "\n").replace("_", " ")
-
-
 def _save_sample_grid(
     images: torch.Tensor,
     labels: torch.Tensor,
@@ -238,7 +233,7 @@ def _save_sample_grid(
         if i < n:
             ax.imshow(_unnormalize(images[i]))
             label_idx = int(labels[i].item())
-            ax.set_title(_format_label(class_names[label_idx]), fontsize=9)
+            ax.set_title(format_class_label(class_names[label_idx], multiline=True), fontsize=9)
         ax.axis("off")
 
     fig.suptitle("Sample Training Batch (Un-normalized)", fontsize=13, y=1.02)

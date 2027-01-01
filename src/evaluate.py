@@ -2,56 +2,26 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 import torch
-from PIL import Image
+from PIL import Image, ImageOps
 from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, f1_score
 from torch.utils.data import DataLoader
 from torchvision import datasets
 from tqdm import tqdm
 
 from src.dataset import FlatImageDataset, get_transforms
-from src.model import build_model
-from src.utils import load_config
-
-
-def _autocast_context(use_amp: bool) -> contextlib.AbstractContextManager[Any]:
-    """Return CUDA AMP autocast context when enabled, or a no-op context."""
-    if use_amp:
-        return torch.amp.autocast("cuda")
-    return contextlib.nullcontext()
-
-
-def _format_label(class_name: str, multiline: bool = True) -> str:
-    """Format PlantVillage-style class names cleanly for plots."""
-    sep = "\n" if multiline else " - "
-    return class_name.replace("___", sep).replace("_", " ")
-
-
-def load_checkpoint_model(
-    checkpoint_path: str | Path,
-    device: torch.device,
-) -> tuple[torch.nn.Module, dict[str, Any]]:
-    """Restore a trained model and metadata from a checkpoint file."""
-    ckpt_path = Path(checkpoint_path)
-    if not ckpt_path.is_file():
-        raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
-
-    checkpoint = torch.load(ckpt_path, map_location=device, weights_only=False)
-    model = build_model(
-        model_name=str(checkpoint["model_name"]),
-        num_classes=int(checkpoint["num_classes"]),
-        pretrained=False,
-        drop_rate=0.0,
-    ).to(device)
-    model.load_state_dict(checkpoint["model_state_dict"])
-    model.eval()
-    return model, checkpoint
+from src.utils import (
+    autocast_context,
+    format_class_label,
+    load_checkpoint_model,
+    load_config,
+    select_diverse_paths,
+)
 
 
 @torch.no_grad()
@@ -61,14 +31,13 @@ def evaluate_validation(
     class_names: list[str],
     device: torch.device,
     use_amp: bool,
-) -> tuple[list[int], list[int], list[float], list[dict[str, Any]]]:
+) -> tuple[list[int], list[int], list[dict[str, Any]]]:
     """Run validation inference and collect predictions and misclassifications."""
     val_dataset = val_loader.dataset
     assert isinstance(val_dataset, datasets.ImageFolder)
 
     all_targets: list[int] = []
     all_preds: list[int] = []
-    all_confs: list[float] = []
     misclassified: list[dict[str, Any]] = []
 
     sample_offset = 0
@@ -76,7 +45,7 @@ def evaluate_validation(
         batch_size = labels.size(0)
         images = images.to(device, non_blocking=True)
 
-        with _autocast_context(use_amp):
+        with autocast_context(use_amp):
             logits = model(images)
 
         probs = logits.float().softmax(dim=1)
@@ -88,7 +57,6 @@ def evaluate_validation(
 
         all_targets.extend(targets_list)
         all_preds.extend(preds_list)
-        all_confs.extend(confs_list)
 
         for i in range(batch_size):
             if preds_list[i] != targets_list[i]:
@@ -104,7 +72,7 @@ def evaluate_validation(
 
         sample_offset += batch_size
 
-    return all_targets, all_preds, all_confs, misclassified
+    return all_targets, all_preds, misclassified
 
 
 def save_confusion_matrix(
@@ -121,7 +89,7 @@ def save_confusion_matrix(
     import seaborn as sns
 
     cm = confusion_matrix(y_true, y_pred, labels=list(range(len(class_names))))
-    short_labels = [_format_label(name, multiline=False) for name in class_names]
+    short_labels = [format_class_label(name, multiline=False) for name in class_names]
 
     fig, ax = plt.subplots(figsize=(20, 18))
     sns.heatmap(
@@ -172,9 +140,9 @@ def save_misclassified_grid(
         if i < n:
             row = ordered[i]
             with Image.open(row["image_path"]) as img:
-                ax.imshow(img.convert("RGB"))
-            true_txt = _format_label(row["true_label"], multiline=False)
-            pred_txt = _format_label(row["predicted_label"], multiline=False)
+                ax.imshow(ImageOps.exif_transpose(img).convert("RGB"))
+            true_txt = format_class_label(row["true_label"], multiline=False)
+            pred_txt = format_class_label(row["predicted_label"], multiline=False)
             conf_pct = row["confidence"] * 100.0
             ax.set_title(
                 f"True: {true_txt}\nPred: {pred_txt}\nConf: {conf_pct:.2f}%",
@@ -220,7 +188,7 @@ def predict_test_set(
     records: list[dict[str, Any]] = []
     for images, filenames in tqdm(test_loader, desc="Predicting [Test]", leave=False):
         images = images.to(device, non_blocking=True)
-        with _autocast_context(use_amp):
+        with autocast_context(use_amp):
             logits = model(images)
 
         probs = logits.float().softmax(dim=1)
@@ -236,36 +204,7 @@ def predict_test_set(
                 }
             )
 
-    df = pd.DataFrame(records)
-    return df, test_dataset
-
-
-def _select_diverse_indices(filenames: list[str], count: int) -> list[int]:
-    """Select indices spread across distinct filename prefixes (round-robin)."""
-    import re
-
-    groups: dict[str, list[int]] = {}
-    for idx, name in enumerate(filenames):
-        stem = Path(name).stem
-        prefix = re.sub(r"\d+$", "", stem)
-        groups.setdefault(prefix, []).append(idx)
-
-    selected: list[int] = []
-    round_idx = 0
-    keys = sorted(groups.keys())
-    while len(selected) < min(count, len(filenames)):
-        added = False
-        for key in keys:
-            items = groups[key]
-            if round_idx < len(items):
-                selected.append(items[round_idx])
-                added = True
-                if len(selected) == min(count, len(filenames)):
-                    break
-        if not added:
-            break
-        round_idx += 1
-    return selected
+    return pd.DataFrame(records), test_dataset
 
 
 def save_test_predictions_grid(
@@ -274,23 +213,29 @@ def save_test_predictions_grid(
     output_path: Path,
     num_images: int = 12,
 ) -> Path:
-    """Save a 3x4 grid of test images annotated with predicted class and confidence."""
+    """Save a 3x4 grid of diverse test images annotated with predictions."""
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     test_root = Path(test_dir)
-    selected_indices = _select_diverse_indices(predictions_df["filename"].tolist(), num_images)
+    selected_names = {
+        p.name
+        for p in select_diverse_paths(
+            [test_root / f for f in predictions_df["filename"].tolist()],
+            limit=num_images,
+        )
+    }
+    selected_df = predictions_df[predictions_df["filename"].isin(selected_names)].reset_index(drop=True)
 
     fig, axes = plt.subplots(3, 4, figsize=(15, 11))
     for i, ax in enumerate(axes.flat):
-        if i < len(selected_indices):
-            row = predictions_df.iloc[selected_indices[i]]
-            img_path = test_root / row["filename"]
-            with Image.open(img_path) as img:
-                ax.imshow(img.convert("RGB"))
-            pred_label = _format_label(str(row["predicted_class"]), multiline=True)
+        if i < len(selected_df):
+            row = selected_df.iloc[i]
+            with Image.open(test_root / row["filename"]) as img:
+                ax.imshow(ImageOps.exif_transpose(img).convert("RGB"))
+            pred_label = format_class_label(str(row["predicted_class"]), multiline=True)
             conf_pct = float(row["confidence"]) * 100.0
             ax.set_title(
                 f"{row['filename']}\n{pred_label} ({conf_pct:.1f}%)",
@@ -328,10 +273,8 @@ def main() -> None:
     )
     print(f"Device: {device}" + (f" ({torch.cuda.get_device_name(0)}) | AMP: enabled" if use_amp else " | AMP: disabled"))
 
-    # Validation DataLoader (using checkpoint image_size for consistency)
     _, val_transform = get_transforms(image_size)
-    valid_dir = Path(config["data"]["valid_dir"])
-    val_dataset = datasets.ImageFolder(root=valid_dir, transform=val_transform)
+    val_dataset = datasets.ImageFolder(root=Path(config["data"]["valid_dir"]), transform=val_transform)
     assert val_dataset.classes == class_names, (
         "Validation classes do not match checkpoint class_names."
     )
@@ -346,7 +289,7 @@ def main() -> None:
         persistent_workers=(num_workers > 0),
     )
 
-    y_true, y_pred, _, misclassified = evaluate_validation(
+    y_true, y_pred, misclassified = evaluate_validation(
         model=model,
         val_loader=val_loader,
         class_names=class_names,
@@ -365,7 +308,6 @@ def main() -> None:
     print(f"Weighted-F1:              {weighted_f1:.6f}")
     print(f"Misclassified samples:    {len(misclassified)} / {len(y_true)}")
 
-    # Save classification reports (TXT + JSON)
     report_txt = classification_report(
         y_true, y_pred, target_names=class_names, digits=4, zero_division=0
     )
@@ -377,24 +319,20 @@ def main() -> None:
         json.dumps(report_dict, indent=2), encoding="utf-8"
     )
 
-    # Save confusion matrix
     cm_path = save_confusion_matrix(
         y_true, y_pred, class_names, output_dir / "confusion_matrix.png"
     )
 
-    # Save misclassified CSV & grid
     misc_csv_path = output_dir / "misclassified.csv"
-    misc_df = pd.DataFrame(
+    pd.DataFrame(
         misclassified,
         columns=["image_path", "true_label", "predicted_label", "confidence"],
-    )
-    misc_df.to_csv(misc_csv_path, index=False)
+    ).to_csv(misc_csv_path, index=False)
 
     misc_grid_path = save_misclassified_grid(
         misclassified, output_dir / "misclassified_grid.png", max_images=8
     )
 
-    # Test set inference
     test_dir = config["data"]["test_dir"]
     test_df, test_dataset = predict_test_set(
         model=model,
@@ -412,15 +350,12 @@ def main() -> None:
         test_df, test_dir, output_dir / "test_predictions_grid.png", num_images=12
     )
 
-    print(f"\n=== Saved Evaluation Artifacts ===")
+    print("\n=== Saved Evaluation Artifacts ===")
     print(f"- {output_dir / 'classification_report.txt'}")
     print(f"- {output_dir / 'classification_report.json'}")
     print(f"- {cm_path}")
     print(f"- {misc_csv_path}")
-    if misc_grid_path is not None:
-        print(f"- {misc_grid_path}")
-    else:
-        print("- misclassified_grid.png (skipped: 0 misclassifications)")
+    print(f"- {misc_grid_path or 'misclassified_grid.png (skipped: 0 misclassifications)'}")
     print(f"- {test_csv_path} ({len(test_dataset)} images)")
     print(f"- {test_grid_path}")
 

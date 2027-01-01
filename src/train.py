@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import time
 from pathlib import Path
 from typing import Any
@@ -18,7 +17,7 @@ from tqdm import tqdm
 
 from src.dataset import get_dataloaders, save_class_mapping
 from src.model import build_model, count_parameters
-from src.utils import load_config, set_seed
+from src.utils import autocast_context, load_config, set_seed
 
 
 def parse_args() -> argparse.Namespace:
@@ -38,13 +37,6 @@ def parse_args() -> argparse.Namespace:
         help="Run 1 epoch with at most 5 train batches and 2 val batches.",
     )
     return parser.parse_args()
-
-
-def _autocast_context(use_amp: bool) -> contextlib.AbstractContextManager[Any]:
-    """Return CUDA AMP autocast context when enabled, or a no-op context."""
-    if use_amp:
-        return torch.amp.autocast("cuda")
-    return contextlib.nullcontext()
 
 
 def train_one_epoch(
@@ -81,7 +73,7 @@ def train_one_epoch(
 
         optimizer.zero_grad(set_to_none=True)
 
-        with _autocast_context(use_amp):
+        with autocast_context(use_amp):
             logits = model(images)
             loss = criterion(logits, labels)
 
@@ -142,7 +134,7 @@ def validate_one_epoch(
         images = images.to(device, non_blocking=True)
         labels = labels.to(device, non_blocking=True)
 
-        with _autocast_context(use_amp):
+        with autocast_context(use_amp):
             logits = model(images)
             loss = criterion(logits, labels)
 

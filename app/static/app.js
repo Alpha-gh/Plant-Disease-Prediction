@@ -14,7 +14,6 @@
     compareStage: document.getElementById("compareStage"),
     originalImg: document.getElementById("originalImg"),
     gradcamImg: document.getElementById("gradcamImg"),
-    camTag: document.getElementById("camTag"),
     splitHandle: document.getElementById("splitHandle"),
     stageLoading: document.getElementById("stageLoading"),
     opacitySlider: document.getElementById("opacitySlider"),
@@ -39,9 +38,11 @@
     metricClasses: document.getElementById("metricClasses"),
   };
 
-  let activeSampleName = null;
   let isDraggingSplit = false;
   let currentSplit = 52;
+  let hasResult = false;
+  let activeController = null;
+  let requestSeq = 0;
 
   function showError(message) {
     el.errorBanner.textContent = message;
@@ -72,26 +73,24 @@
   }
 
   function updateActiveSampleHighlight(filename) {
-    activeSampleName = filename;
-    const buttons = el.samplesStrip.querySelectorAll(".sample-thumb");
-    buttons.forEach((btn) => {
+    el.samplesStrip.querySelectorAll(".sample-thumb").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.filename === filename);
     });
   }
 
   function renderPrediction(data) {
     clearError();
+    hasResult = true;
 
-    // Switch stage from dropzone to interactive comparison view
     el.dropzone.hidden = true;
     el.compareWrapper.hidden = false;
     el.newUploadBtn.hidden = false;
 
-    el.originalImg.src = `data:image/png;base64,${data.original_b64}`;
-    el.gradcamImg.src = `data:image/png;base64,${data.gradcam_b64}`;
+    const mime = data.image_mime || "image/png";
+    el.originalImg.src = `data:${mime};base64,${data.original_b64}`;
+    el.gradcamImg.src = `data:${mime};base64,${data.gradcam_b64}`;
     el.specimenName.textContent = data.source_name || "uploaded specimen";
 
-    // Right readout panel
     el.readoutEmpty.hidden = true;
     el.readoutBody.hidden = false;
 
@@ -104,7 +103,6 @@
     el.conditionTitle.textContent = data.condition;
     el.speciesSubtitle.textContent = data.species;
 
-    // Top-3 differential breakdown with animated bars
     el.topkList.innerHTML = "";
     const barFills = [];
     (data.top3 || []).forEach((item, index) => {
@@ -116,110 +114,96 @@
 
       const name = document.createElement("span");
       name.className = "topk-name";
-      name.textContent = `${item.species} — ${item.condition}`;
-      name.title = `${item.species} — ${item.condition}`;
+      const label = `${item.species} — ${item.condition}`;
+      name.textContent = label;
+      name.title = label;
 
       const pct = document.createElement("span");
       pct.className = "topk-pct";
       const pctNum = item.confidence * 100;
       pct.textContent = `${pctNum.toFixed(2)}%`;
 
-      row.appendChild(name);
-      row.appendChild(pct);
+      row.append(name, pct);
 
       const track = document.createElement("div");
       track.className = "bar-track";
 
       const fill = document.createElement("div");
-      fill.className = "bar-fill";
-      if (index === 0) {
-        fill.classList.add(isHealthy ? "healthy" : "diseased");
-      } else {
-        fill.classList.add("secondary");
-      }
+      fill.className = `bar-fill ${index === 0 ? (isHealthy ? "healthy" : "diseased") : "secondary"}`;
       track.appendChild(fill);
 
-      li.appendChild(row);
-      li.appendChild(track);
+      li.append(row, track);
       el.topkList.appendChild(li);
       barFills.push({ node: fill, width: Math.max(0.5, pctNum) });
     });
 
-    // Trigger CSS width animation on next frame
     requestAnimationFrame(() => {
       barFills.forEach(({ node, width }) => {
         node.style.width = `${Math.min(100, width)}%`;
       });
     });
 
-    // Telemetry footer
     el.metricLatency.textContent = `${Number(data.latency_ms).toFixed(1)} ms`;
     el.metricResolution.textContent = `${data.image_size}×${data.image_size}`;
   }
 
-  async function runPredictionWithFile(file) {
-    if (!file) return;
-    updateActiveSampleHighlight(null);
+  async function runPrediction(url, fetchOptions, sampleFilename) {
+    if (activeController) activeController.abort();
+    const controller = new AbortController();
+    activeController = controller;
+    const mySeq = ++requestSeq;
+
+    updateActiveSampleHighlight(sampleFilename);
     clearError();
 
-    // Ensure stage shows loading feedback
-    if (el.compareWrapper.hidden) {
-      el.dropzone.hidden = true;
-      el.compareWrapper.hidden = false;
-      el.newUploadBtn.hidden = false;
+    if (hasResult) {
+      setLoading(true);
+    } else {
+      el.specimenName.textContent = "analyzing…";
+      const emptyTitle = el.readoutEmpty.querySelector(".empty-serif");
+      if (emptyTitle) emptyTitle.textContent = "Analyzing specimen…";
     }
-    setLoading(true);
 
     try {
-      const formData = new FormData();
-      formData.append("file", file);
-
-      const res = await fetch("/api/predict?alpha=1.0", {
-        method: "POST",
-        body: formData,
-      });
-
+      const res = await fetch(url, { ...fetchOptions, signal: controller.signal });
       if (!res.ok) {
         const err = await res.json().catch(() => ({ detail: "Prediction failed." }));
         throw new Error(err.detail || `Server error (${res.status})`);
       }
 
       const data = await res.json();
+      if (mySeq !== requestSeq) return;
       renderPrediction(data);
     } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (mySeq !== requestSeq) return;
+      if (!hasResult) {
+        el.dropzone.hidden = false;
+        el.compareWrapper.hidden = true;
+        el.newUploadBtn.hidden = true;
+        el.specimenName.textContent = "—";
+        const emptyTitle = el.readoutEmpty.querySelector(".empty-serif");
+        if (emptyTitle) emptyTitle.textContent = "Awaiting specimen";
+      }
       showError(err.message || "Unable to analyze this image.");
     } finally {
-      setLoading(false);
+      if (mySeq === requestSeq) {
+        activeController = null;
+        setLoading(false);
+      }
     }
   }
 
-  async function runPredictionWithSample(filename) {
-    updateActiveSampleHighlight(filename);
-    clearError();
+  function predictFile(file) {
+    if (!file) return;
+    const formData = new FormData();
+    formData.append("file", file);
+    runPrediction("/api/predict?alpha=1.0", { method: "POST", body: formData }, null);
+  }
 
-    if (el.compareWrapper.hidden) {
-      el.dropzone.hidden = true;
-      el.compareWrapper.hidden = false;
-      el.newUploadBtn.hidden = false;
-    }
-    setLoading(true);
-
-    try {
-      const url = `/api/predict?sample_name=${encodeURIComponent(filename)}&alpha=1.0`;
-      const res = await fetch(url, { method: "POST" });
-
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: "Prediction failed." }));
-        throw new Error(err.detail || `Server error (${res.status})`);
-      }
-
-      const data = await res.json();
-      renderPrediction(data);
-    } catch (err) {
-      showError(err.message || "Unable to analyze the selected sample.");
-    } finally {
-      setLoading(false);
-    }
+  function predictSample(filename) {
+    const url = `/api/predict?sample_name=${encodeURIComponent(filename)}&alpha=1.0`;
+    runPrediction(url, { method: "POST" }, filename);
   }
 
   async function loadHealth() {
@@ -251,8 +235,7 @@
     try {
       const res = await fetch("/api/samples");
       if (!res.ok) return;
-      const data = await res.json();
-      const samples = data.samples || [];
+      const samples = (await res.json()).samples || [];
       if (!samples.length) return;
 
       el.samplesStrip.innerHTML = "";
@@ -270,7 +253,7 @@
         img.loading = "lazy";
 
         btn.appendChild(img);
-        btn.addEventListener("click", () => runPredictionWithSample(sample.filename));
+        btn.addEventListener("click", () => predictSample(sample.filename));
         el.samplesStrip.appendChild(btn);
       });
 
@@ -280,7 +263,6 @@
     }
   }
 
-  // ── Drag-and-drop / File picker wiring ────────────────────────────
   function openFilePicker() {
     el.fileInput.value = "";
     el.fileInput.click();
@@ -288,7 +270,6 @@
 
   el.dropzone.addEventListener("click", openFilePicker);
   el.newUploadBtn.addEventListener("click", openFilePicker);
-
   el.dropzone.addEventListener("keydown", (e) => {
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
@@ -298,7 +279,7 @@
 
   el.fileInput.addEventListener("change", () => {
     const file = el.fileInput.files && el.fileInput.files[0];
-    if (file) runPredictionWithFile(file);
+    if (file) predictFile(file);
   });
 
   ["dragenter", "dragover"].forEach((evt) => {
@@ -317,29 +298,31 @@
 
   el.dropzone.addEventListener("drop", (e) => {
     const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-    if (file) runPredictionWithFile(file);
+    if (file) predictFile(file);
   });
 
-  // Also allow dropping a replacement image directly onto the active comparison stage
   el.compareStage.addEventListener("dragover", (e) => e.preventDefault());
   el.compareStage.addEventListener("drop", (e) => {
     e.preventDefault();
     const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-    if (file) runPredictionWithFile(file);
+    if (file) predictFile(file);
   });
 
-  // ── Comparison slider dragging & keyboard accessibility ───────────
   function updateSplitFromPointer(clientX) {
     const rect = el.compareStage.getBoundingClientRect();
     if (rect.width <= 0) return;
-    const pct = ((clientX - rect.left) / rect.width) * 100;
-    setSplit(pct);
+    setSplit(((clientX - rect.left) / rect.width) * 100);
   }
 
   el.compareStage.addEventListener("pointerdown", (e) => {
+    if (!hasResult || !el.stageLoading.hidden) return;
     if (e.button !== 0 && e.pointerType === "mouse") return;
     isDraggingSplit = true;
-    el.compareStage.setPointerCapture(e.pointerId);
+    try {
+      el.compareStage.setPointerCapture(e.pointerId);
+    } catch {
+      // Fallback safely if browser denies capture
+    }
     updateSplitFromPointer(e.clientX);
   });
 
@@ -348,13 +331,22 @@
     updateSplitFromPointer(e.clientX);
   });
 
-  const endDrag = () => {
+  const endDrag = (e) => {
+    if (!isDraggingSplit) return;
     isDraggingSplit = false;
+    try {
+      if (e && el.compareStage.hasPointerCapture(e.pointerId)) {
+        el.compareStage.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore release errors on detached pointers
+    }
   };
   el.compareStage.addEventListener("pointerup", endDrag);
   el.compareStage.addEventListener("pointercancel", endDrag);
 
   el.splitHandle.addEventListener("keydown", (e) => {
+    if (!hasResult) return;
     if (e.key === "ArrowLeft") {
       e.preventDefault();
       setSplit(currentSplit - 4);
@@ -370,7 +362,6 @@
     }
   });
 
-  // ── Opacity slider & quick stage buttons ──────────────────────────
   el.opacitySlider.addEventListener("input", () => {
     setOpacity(Number(el.opacitySlider.value));
   });
@@ -378,12 +369,9 @@
   el.resetSplitBtn.addEventListener("click", () => setSplit(50));
   el.fullOverlayBtn.addEventListener("click", () => {
     setSplit(100);
-    if (Number(el.opacitySlider.value) < 25) {
-      setOpacity(50);
-    }
+    if (Number(el.opacitySlider.value) < 25) setOpacity(50);
   });
 
-  // Initialize
   setSplit(52);
   setOpacity(45);
   loadHealth();
