@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import re
@@ -15,19 +16,26 @@ import torch
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from src.dataset import IMAGE_EXTENSIONS, get_transforms
 from src.gradcam import generate_gradcam_overlay
-from src.model import build_model
-from src.utils import load_config
+from src.utils import (
+    format_model_name,
+    load_checkpoint_model,
+    load_config,
+    parse_class_label,
+    select_diverse_paths,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 CONFIG_PATH = REPO_ROOT / "configs" / "config.yaml"
 CHECKPOINT_PATH = REPO_ROOT / "outputs" / "best_model.pth"
 
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB upload cap
 _ALLOWED_UPLOAD_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+_JPEG_QUALITY = 88
 
 
 class ModelState:
@@ -53,37 +61,49 @@ class ModelState:
 state = ModelState()
 
 
-def _format_model_name(raw_name: str) -> str:
-    """Convert timm model identifiers like ``efficientnet_b0`` into display names."""
-    parts = raw_name.split("_")
-    formatted = []
-    for p in parts:
-        if p.lower() == "efficientnet":
-            formatted.append("EfficientNet")
-        else:
-            formatted.append(p.upper() if len(p) <= 2 else p.capitalize())
-    return "-".join(formatted)
-
-
-def _parse_class_label(raw_name: str) -> tuple[str, str, bool]:
-    """Parse ``Species___Condition`` into ``(species, condition, is_healthy)``."""
-    if "___" in raw_name:
-        species_raw, condition_raw = raw_name.split("___", 1)
-    else:
-        species_raw, condition_raw = raw_name, "Unknown"
-
-    species = " ".join(species_raw.replace("_", " ").split())
-    condition = " ".join(condition_raw.replace("_", " ").split())
-    is_healthy = condition.lower() == "healthy"
-    condition_display = "Healthy" if is_healthy else condition.title()
-    return species, condition_display, is_healthy
-
-
-def _pil_to_b64_png(image: Image.Image) -> str:
-    """Encode a PIL Image as a raw base64 PNG string."""
+def _pil_to_b64_jpeg(image: Image.Image) -> str:
+    """Encode an RGB PIL Image as a compact base64 JPEG string."""
     buffer = io.BytesIO()
-    image.save(buffer, format="PNG")
+    image.convert("RGB").save(
+        buffer,
+        format="JPEG",
+        quality=_JPEG_QUALITY,
+        optimize=True,
+    )
     return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def _open_normalized_rgb(source: io.BytesIO | Path) -> Image.Image:
+    """Decode an image and apply EXIF orientation transpose before converting to RGB."""
+    with Image.open(source) as img:
+        return ImageOps.exif_transpose(img).convert("RGB")
+
+
+def _resolve_sample_path(filename: str) -> Path:
+    """Validate ``filename`` against path traversal and resolve inside ``test_dir``."""
+    if state.test_dir is None:
+        raise HTTPException(status_code=404, detail="Sample test directory unavailable.")
+
+    if (
+        not filename
+        or Path(filename).name != filename
+        or ".." in filename
+        or ":" in filename
+    ):
+        raise HTTPException(status_code=400, detail="Invalid filename.")
+
+    test_root = state.test_dir.resolve()
+    target = (test_root / filename).resolve()
+    if not target.is_relative_to(test_root):
+        raise HTTPException(status_code=400, detail="Invalid filename.")
+
+    if target.suffix.lower() not in IMAGE_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="Unsupported sample image type.")
+
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail=f"Sample not found: {filename}")
+
+    return target
 
 
 def _load_resources() -> None:
@@ -104,23 +124,11 @@ def _load_resources() -> None:
         return
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    checkpoint = torch.load(CHECKPOINT_PATH, map_location=device, weights_only=False)
+    model, checkpoint = load_checkpoint_model(CHECKPOINT_PATH, device)
 
-    model_name = str(checkpoint["model_name"])
-    num_classes = int(checkpoint["num_classes"])
     image_size = int(checkpoint["image_size"])
-    class_names = list(checkpoint["class_names"])
-
-    model = build_model(
-        model_name=model_name,
-        num_classes=num_classes,
-        pretrained=False,
-        drop_rate=0.0,
-    ).to(device)
-    model.load_state_dict(checkpoint["model_state_dict"])
-    model.eval()
-
     _, val_transform = get_transforms(image_size)
+    model_name = str(checkpoint["model_name"])
 
     state.model = model
     state.device = device
@@ -128,67 +136,59 @@ def _load_resources() -> None:
         f"CUDA · {torch.cuda.get_device_name(0)}" if device.type == "cuda" else "CPU"
     )
     state.model_name = model_name
-    state.display_model_name = _format_model_name(model_name)
-    state.num_classes = num_classes
-    state.class_names = class_names
+    state.display_model_name = format_model_name(model_name)
+    state.num_classes = int(checkpoint["num_classes"])
+    state.class_names = list(checkpoint["class_names"])
     state.image_size = image_size
-    state.val_acc = (
-        float(checkpoint["val_acc"]) if checkpoint.get("val_acc") is not None else None
-    )
+    state.val_acc = float(checkpoint["val_acc"]) if checkpoint.get("val_acc") is not None else None
     state.val_macro_f1 = (
-        float(checkpoint["val_macro_f1"])
-        if checkpoint.get("val_macro_f1") is not None
-        else None
+        float(checkpoint["val_macro_f1"]) if checkpoint.get("val_macro_f1") is not None else None
     )
-    state.best_epoch = (
-        int(checkpoint["epoch"]) if checkpoint.get("epoch") is not None else None
-    )
+    state.best_epoch = int(checkpoint["epoch"]) if checkpoint.get("epoch") is not None else None
     state.val_transform = val_transform
 
 
-def _get_diverse_sample_paths(limit: int = 8) -> list[Path]:
-    """Return up to ``limit`` diverse sample image paths from the local test directory."""
-    if state.test_dir is None or not state.test_dir.is_dir():
-        return []
+def _run_prediction_sync(
+    pil_image: Image.Image,
+    alpha: float,
+) -> tuple[list[int], list[float], Image.Image, float]:
+    """Run thread-safe GPU inference and Grad-CAM outside the asyncio event loop."""
+    assert state.model is not None and state.val_transform is not None
+    image_tensor = state.val_transform(pil_image)
+    batch_tensor = image_tensor.unsqueeze(0).to(state.device)
 
-    files = sorted(
-        (
-            p
-            for p in state.test_dir.iterdir()
-            if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
-        ),
-        key=lambda p: p.name.lower(),
-    )
+    with state.lock:
+        if state.device.type == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
 
-    groups: dict[str, list[Path]] = {}
-    for p in files:
-        prefix = re.sub(r"\d+$", "", p.stem)
-        groups.setdefault(prefix, []).append(p)
+        with torch.no_grad():
+            logits = state.model(batch_tensor)
+            probs = logits.float().softmax(dim=1)[0]
 
-    selected: list[Path] = []
-    round_idx = 0
-    keys = sorted(groups.keys())
-    while len(selected) < min(limit, len(files)):
-        added = False
-        for key in keys:
-            items = groups[key]
-            if round_idx < len(items):
-                selected.append(items[round_idx])
-                added = True
-                if len(selected) == min(limit, len(files)):
-                    break
-        if not added:
-            break
-        round_idx += 1
+        topk_vals, topk_idxs = torch.topk(probs, k=min(3, len(state.class_names)))
+        top_idx_list = topk_idxs.cpu().tolist()
+        top_val_list = topk_vals.cpu().tolist()
 
-    return selected
+        _, _, overlay_rgb = generate_gradcam_overlay(
+            model=state.model,
+            image_tensor=image_tensor,
+            original_pil_image=pil_image,
+            target_class=int(top_idx_list[0]),
+            alpha=alpha,
+        )
+
+        if state.device.type == "cuda":
+            torch.cuda.synchronize()
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+
+    return top_idx_list, top_val_list, Image.fromarray(overlay_rgb), latency_ms
 
 
 def _pretty_sample_label(filename: str) -> str:
     """Turn a filename like ``TomatoEarlyBlight1.JPG`` into a concise label."""
     stem = re.sub(r"\d+$", "", Path(filename).stem)
-    spaced = re.sub(r"(?<!^)(?=[A-Z])", " ", stem)
-    return " ".join(spaced.split())
+    return " ".join(re.sub(r"(?<!^)(?=[A-Z])", " ", stem).split())
 
 
 @asynccontextmanager
@@ -231,9 +231,7 @@ async def health() -> JSONResponse:
             "num_classes": state.num_classes,
             "image_size": state.image_size,
             "val_acc": round(state.val_acc, 6) if state.val_acc is not None else None,
-            "val_macro_f1": (
-                round(state.val_macro_f1, 4) if state.val_macro_f1 is not None else None
-            ),
+            "val_macro_f1": round(state.val_macro_f1, 4) if state.val_macro_f1 is not None else None,
             "best_epoch": state.best_epoch,
             "device": state.device.type,
             "device_label": state.device_label,
@@ -244,7 +242,14 @@ async def health() -> JSONResponse:
 @app.get("/api/samples")
 async def list_samples() -> dict[str, Any]:
     """Return up to 8 diverse sample test image entries."""
-    paths = _get_diverse_sample_paths(limit=8)
+    if state.test_dir is None or not state.test_dir.is_dir():
+        return {"samples": []}
+
+    all_files = [
+        p for p in state.test_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+    ]
+    selected = select_diverse_paths(all_files, limit=8)
     return {
         "samples": [
             {
@@ -252,7 +257,7 @@ async def list_samples() -> dict[str, Any]:
                 "label": _pretty_sample_label(p.name),
                 "url": f"/api/samples/{p.name}",
             }
-            for p in paths
+            for p in selected
         ]
     }
 
@@ -260,21 +265,7 @@ async def list_samples() -> dict[str, Any]:
 @app.get("/api/samples/{filename}")
 async def get_sample_image(filename: str) -> FileResponse:
     """Serve a validated sample image from the configured test directory."""
-    if state.test_dir is None:
-        raise HTTPException(status_code=404, detail="Sample test directory unavailable.")
-
-    safe_name = Path(filename).name
-    if safe_name != filename:
-        raise HTTPException(status_code=400, detail="Invalid filename.")
-
-    target = (state.test_dir / safe_name).resolve()
-    if not target.is_file() or target.parent != state.test_dir:
-        raise HTTPException(status_code=404, detail=f"Sample not found: {filename}")
-
-    if target.suffix.lower() not in IMAGE_EXTENSIONS:
-        raise HTTPException(status_code=400, detail="Unsupported sample image type.")
-
-    return FileResponse(target)
+    return FileResponse(_resolve_sample_path(filename))
 
 
 @app.post("/api/predict")
@@ -283,85 +274,57 @@ async def predict(
     sample_name: str | None = Query(default=None),
     alpha: float = Query(default=1.0, ge=0.0, le=1.0),
 ) -> dict[str, Any]:
-    """Run disease classification and Grad-CAM attribution on an uploaded or sample leaf.
-
-    By default ``alpha=1.0`` returns the pure Grad-CAM heatmap PNG so the frontend can
-    blend opacity interactively at 60fps against the original image.
-    """
+    """Classify an uploaded or sample leaf image and return Grad-CAM attribution."""
     if state.model is None or state.val_transform is None:
         raise HTTPException(
             status_code=503,
             detail="Model checkpoint not loaded. Run `python -m src.train` first.",
         )
 
-    source_name = ""
-    if file is not None and file.filename:
+    if file is not None:
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="Uploaded file is missing a filename.")
         ext = Path(file.filename).suffix.lower()
         if ext and ext not in _ALLOWED_UPLOAD_EXTS:
             raise HTTPException(
                 status_code=400,
                 detail="Unsupported image format. Please upload a JPG, JPEG, or PNG image.",
             )
-        raw_bytes = await file.read()
+        raw_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        if len(raw_bytes) > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail="Uploaded image exceeds the 10 MB size limit.",
+            )
         try:
-            with Image.open(io.BytesIO(raw_bytes)) as img:
-                pil_image = img.convert("RGB")
+            pil_image = _open_normalized_rgb(io.BytesIO(raw_bytes))
         except (UnidentifiedImageError, OSError) as exc:
-            raise HTTPException(status_code=400, detail="Invalid image file.") from exc
-        source_name = file.filename
-    elif sample_name:
-        if state.test_dir is None:
-            raise HTTPException(status_code=404, detail="Sample test directory unavailable.")
-        safe_name = Path(sample_name).name
-        if safe_name != sample_name:
-            raise HTTPException(status_code=400, detail="Invalid sample name.")
-        sample_path = (state.test_dir / safe_name).resolve()
-        if not sample_path.is_file() or sample_path.parent != state.test_dir:
-            raise HTTPException(status_code=404, detail=f"Sample not found: {sample_name}")
-        with Image.open(sample_path) as img:
-            pil_image = img.convert("RGB")
-        source_name = safe_name
+            raise HTTPException(status_code=400, detail="Invalid or corrupted image file.") from exc
+        source_name = Path(file.filename).name
+    elif sample_name is not None:
+        sample_path = _resolve_sample_path(sample_name)
+        try:
+            pil_image = _open_normalized_rgb(sample_path)
+        except (UnidentifiedImageError, OSError) as exc:
+            raise HTTPException(status_code=400, detail="Unable to read sample image.") from exc
+        source_name = sample_path.name
     else:
         raise HTTPException(
             status_code=400,
             detail="Provide either an uploaded image file or a `sample_name` query parameter.",
         )
 
-    # Preprocess and run thread-safe inference + Grad-CAM
-    image_tensor = state.val_transform(pil_image)
-    batch_tensor = image_tensor.unsqueeze(0).to(state.device)
-
-    with state.lock:
-        if state.device.type == "cuda":
-            torch.cuda.synchronize()
-        t0 = time.perf_counter()
-
-        with torch.no_grad():
-            logits = state.model(batch_tensor)
-            probs = logits.float().softmax(dim=1)[0]
-
-        topk_vals, topk_idxs = torch.topk(probs, k=min(3, len(state.class_names)))
-        top_idx_list = topk_idxs.cpu().tolist()
-        top_val_list = topk_vals.cpu().tolist()
-        top1_idx = int(top_idx_list[0])
-
-        _, _, overlay_rgb = generate_gradcam_overlay(
-            model=state.model,
-            image_tensor=image_tensor,
-            original_pil_image=pil_image,
-            target_class=top1_idx,
-            alpha=alpha,
-        )
-
-        if state.device.type == "cuda":
-            torch.cuda.synchronize()
-        latency_ms = (time.perf_counter() - t0) * 1000.0
+    top_idx_list, top_val_list, gradcam_pil, latency_ms = await asyncio.to_thread(
+        _run_prediction_sync,
+        pil_image,
+        alpha,
+    )
 
     top3_entries = []
     for idx, prob in zip(top_idx_list, top_val_list):
-        species, condition, _ = _parse_class_label(state.class_names[int(idx)])
+        species, condition, _ = parse_class_label(state.class_names[int(idx)])
         top3_entries.append(
             {
                 "species": species,
@@ -370,8 +333,7 @@ async def predict(
             }
         )
 
-    top_species, top_condition, is_healthy = _parse_class_label(state.class_names[top1_idx])
-    gradcam_pil = Image.fromarray(overlay_rgb)
+    top_species, top_condition, is_healthy = parse_class_label(state.class_names[int(top_idx_list[0])])
 
     return {
         "source_name": source_name,
@@ -382,6 +344,7 @@ async def predict(
         "top3": top3_entries,
         "latency_ms": round(latency_ms, 1),
         "image_size": state.image_size,
-        "original_b64": _pil_to_b64_png(pil_image),
-        "gradcam_b64": _pil_to_b64_png(gradcam_pil),
+        "image_mime": "image/jpeg",
+        "original_b64": _pil_to_b64_jpeg(pil_image),
+        "gradcam_b64": _pil_to_b64_jpeg(gradcam_pil),
     }
